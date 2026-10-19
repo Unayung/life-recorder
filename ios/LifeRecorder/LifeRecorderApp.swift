@@ -1,19 +1,7 @@
 import SwiftUI
-import UIKit
-
-final class AppDelegate: NSObject, UIApplicationDelegate {
-    func application(_ application: UIApplication,
-                     handleEventsForBackgroundURLSession identifier: String,
-                     completionHandler: @escaping () -> Void) {
-        guard identifier == UploadManager.sessionID else { completionHandler(); return }
-        UploadManager.shared.backgroundCompletion = completionHandler
-        UploadManager.shared.activate()
-    }
-}
 
 @main
 struct LifeRecorderApp: App {
-    @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var recorder = Recorder()
     @StateObject private var uploads = UploadManager.shared
     @Environment(\.scenePhase) private var scenePhase

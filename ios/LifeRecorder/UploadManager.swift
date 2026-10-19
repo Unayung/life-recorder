@@ -4,11 +4,9 @@ import UIKit
 
 final class UploadManager: NSObject, ObservableObject, URLSessionDataDelegate, URLSessionTaskDelegate {
     static let shared = UploadManager()
-    static let sessionID = "com.unayung.liferecorder.uploads"
     @Published private(set) var pendingCount = 0
     @Published private(set) var status = "Pair with your Mac to upload"
     @Published private(set) var lastUploadedAt: Date?
-    var backgroundCompletion: (() -> Void)?
     private var responseData: [Int: Data] = [:]
     private var retries: [String: Date] = [:]
     private var failureCounts: [String: Int] = [:]
@@ -16,17 +14,20 @@ final class UploadManager: NSObject, ObservableObject, URLSessionDataDelegate, U
     private var authenticationRejected = false
     private var timer: Timer?
     private static let staleTaskInterval: TimeInterval = 15 * 60
+    private static let maxInFlight = 6
+    // A foreground session, not a background one: background audio keeps the app
+    // running while recording, and iOS defers background-session tasks created
+    // from the background to about one clip a minute, so a backlog never drained.
+    // ponytail: uploads pause while the app is suspended; clips stay queued until it wakes.
     private lazy var session: URLSession = {
-        let config = URLSessionConfiguration.background(withIdentifier: Self.sessionID)
-        config.isDiscretionary = false
-        config.sessionSendsLaunchEvents = true
+        let config = URLSessionConfiguration.default
         config.allowsCellularAccess = true
         config.waitsForConnectivity = true
         config.timeoutIntervalForRequest = 120
-        // A connectivity-waiting task must not occupy one of the two upload
-        // slots for days if the LAN route or hostname becomes stale.
+        // A connectivity-waiting task must not occupy an upload
+        // slot for days if the LAN route or hostname becomes stale.
         config.timeoutIntervalForResource = 30 * 60
-        config.httpMaximumConnectionsPerHost = 2
+        config.httpMaximumConnectionsPerHost = Self.maxInFlight
         config.tlsMinimumSupportedProtocolVersion = .TLSv12
         config.tlsMaximumSupportedProtocolVersion = .TLSv13
         return URLSession(configuration: config, delegate: self, delegateQueue: .main)
@@ -37,7 +38,6 @@ final class UploadManager: NSObject, ObservableObject, URLSessionDataDelegate, U
     }
 
     func activate() {
-        _ = session // Reattach transfers if iOS launched us to deliver an upload result.
         if timer == nil {
             timer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in self?.pump() }
         }
@@ -82,7 +82,7 @@ final class UploadManager: NSObject, ObservableObject, URLSessionDataDelegate, U
                     }
                     active.insert(id)
                 }
-                var available = max(0, 2 - active.count)
+                var available = max(0, Self.maxInFlight - active.count)
                 for chunk in pending where !active.contains(chunk.name) {
                     guard available > 0 else { break }
                     if let retry = self.retries[chunk.name], retry > Date() { continue }
@@ -101,14 +101,11 @@ final class UploadManager: NSObject, ObservableObject, URLSessionDataDelegate, U
                     request.setValue(String(chunk.duration), forHTTPHeaderField: "X-Duration-Seconds")
                     let task = self.session.uploadTask(with: request, fromFile: chunk.audioURL)
                     task.taskDescription = Self.taskDescription(for: chunk.name)
-                    task.countOfBytesClientExpectsToSend = (try? chunk.audioURL.resourceValues(forKeys: [.fileSizeKey]).fileSize)
-                        .map(Int64.init) ?? NSURLSessionTransferSizeUnknown
-                    task.countOfBytesClientExpectsToReceive = 512
                     task.resume()
                     available -= 1
                 }
                 if pending.isEmpty { self.status = "All completed audio uploaded" }
-                else if active.isEmpty && available == 2 { /* Keep the latest actionable error. */ }
+                else if active.isEmpty && available == Self.maxInFlight { /* Keep the latest actionable error. */ }
                 else { self.status = "Uploading when connected" }
             }
         }
@@ -185,11 +182,5 @@ final class UploadManager: NSObject, ObservableObject, URLSessionDataDelegate, U
                     didReceive challenge: URLAuthenticationChallenge,
                     completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
         PinnedTransport.verify(challenge, completionHandler)
-    }
-
-    func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
-        let completion = backgroundCompletion
-        backgroundCompletion = nil
-        completion?()
     }
 }
