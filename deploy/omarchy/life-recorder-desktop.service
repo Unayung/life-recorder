@@ -7,6 +7,8 @@ WorkingDirectory=%h/Projects/life-recorder
 ExecStart=/usr/bin/python3 desktop/capture_linux.py
 Restart=always
 RestartSec=10
+# Long enough for the loop's 5 s sleep plus ffmpeg writing the last segment's index.
+TimeoutStopSec=20
 
 [Install]
 WantedBy=default.target

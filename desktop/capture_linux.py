@@ -21,8 +21,10 @@ import time
 import uuid
 
 MEETING_APPS = ("msedge", "chromium", "chrome", "brave", "firefox", "slack", "zoom")
-GAMES = ("net.minecraft.client.main.main", "prismlauncher", "minecraft")
+# Matched against whole arguments, so a shell command that merely mentions "minecraft" is no game.
+GAMES = ("net.minecraft.client.main.main", "minecraft-launcher", "prismlauncher")
 GRACE_SECONDS = 30  # A muted mic or a rejoin shouldn't split one meeting into two recordings.
+STALL_SECONDS = 120  # A healthy recorder starts a new segment every minute.
 
 
 def meeting_app_using_mic(apps) -> bool:
@@ -42,10 +44,10 @@ def game_running(games) -> bool:
         if not entry.name.isdigit() or int(entry.name) == os.getpid():
             continue
         try:
-            command = entry.joinpath("cmdline").read_bytes().decode("utf-8", "replace").lower()
+            argv = entry.joinpath("cmdline").read_bytes().decode("utf-8", "replace").lower().split("\0")
         except OSError:  # The process ended while we were looking at it.
             continue
-        if any(game in command for game in games):
+        if any(arg in games or Path(arg).name in games for arg in argv):
             return True
     return False
 
@@ -123,7 +125,11 @@ def main():
     def end_recording(reason: str):
         nonlocal recorder, mode
         recorder.send_signal(signal.SIGINT)  # Lets ffmpeg finish the last segment cleanly.
-        recorder.wait()
+        try:
+            recorder.wait(timeout=10)
+        except subprocess.TimeoutExpired:  # A wedged ffmpeg must not freeze capture and uploads with it.
+            recorder.kill()
+            recorder.wait()
         recorder, mode = None, None
         print(reason, flush=True)
 
@@ -139,12 +145,14 @@ def main():
                 end_recording(f"{mode} gave way to a {wanted}")
             if recorder is None:
                 mode = wanted
-                recorder = start_recording(spool, speakers=wanted == "meeting")
+                recorder, started = start_recording(spool, speakers=wanted == "meeting"), time.time()
                 print(f"{wanted} started, recording{'' if wanted == 'meeting' else ' the microphone only'}",
                       flush=True)
         elif recorder and time.monotonic() - last_seen > GRACE_SECONDS:
             end_recording(f"{mode} ended, stopped")
         segments = sorted(spool.glob("*.m4a"))
+        if recorder and time.time() - max([started] + [p.stat().st_mtime for p in segments[-1:]]) > STALL_SECONDS:
+            end_recording(f"{mode} recording stalled (no audio for {STALL_SECONDS}s), restarting")
         if recorder:
             segments = segments[:-1]  # The newest file is still being written.
         for path in segments:
@@ -152,8 +160,7 @@ def main():
                 path.unlink()
         time.sleep(5)
     if recorder:
-        recorder.send_signal(signal.SIGINT)
-        recorder.wait()
+        end_recording("stopping")
 
 
 if __name__ == "__main__":
