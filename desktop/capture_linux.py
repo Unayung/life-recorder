@@ -53,12 +53,14 @@ def game_running(games) -> bool:
 def start_recording(spool: Path, speakers: bool = True) -> subprocess.Popen:
     # Segment names carry the UTC start time; the uploader turns them into X-Started-At.
     sources = ["-f", "pulse", "-i", "default"]
-    mix = []
+    channels = ["-ac", "1"]
     if speakers:
+        # Microphone left, speakers right: the receiver hears who is "me" and who is the call.
         sources += ["-f", "pulse", "-i", "@DEFAULT_MONITOR@"]
-        mix = ["-filter_complex", "amix=inputs=2:duration=longest:normalize=0"]
+        channels = ["-filter_complex", "[0:a]aformat=channel_layouts=mono[mic];"
+                    "[1:a]aformat=channel_layouts=mono[call];[mic][call]amerge=inputs=2", "-ac", "2"]
     return subprocess.Popen(
-        ["ffmpeg", "-loglevel", "error", "-nostdin", *sources, *mix, "-ac", "1", "-ar", "16000",
+        ["ffmpeg", "-loglevel", "error", "-nostdin", *sources, *channels, "-ar", "16000",
          "-c:a", "aac", "-b:a", "64k", "-f", "segment", "-segment_time", "60", "-segment_format", "ipod",
          "-reset_timestamps", "1", "-strftime", "1", str(spool / "%Y-%m-%dT%H-%M-%S.m4a")],
         env={**os.environ, "TZ": "UTC"})

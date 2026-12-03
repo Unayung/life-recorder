@@ -202,6 +202,26 @@ class ReceiverTests(unittest.TestCase):
         self.assertEqual(self.correct("2026-09-10", {"heard": "Model7", "correct": "Model7"})[0], 200)
         self.assertEqual(summary.read_text(encoding="utf-8"), "- Model7 效果好\n")
 
+    def test_a_meeting_voice_named_once_is_named_across_the_meeting(self):
+        _, _, first = self.upload(started="2026-09-10T14:00:00.000Z")
+        _, _, second = self.upload(started="2026-09-10T14:01:00.000Z")
+        self.inbox.complete(first, "我：好 開始吧\n14:00-A：我先報告 [音樂]")
+        self.inbox.complete(second, "14:00-A：報告完了\n14:00-B：謝謝觀看!")
+        transcript = (self.inbox.days / "2026-09-10.md").read_text(encoding="utf-8")
+        # Each turn is its own entry, and a hallucinated turn is dropped without losing its speaker's line.
+        self.assertIn("[14:00] 我：好 開始吧\n\n[14:00] 14:00-A：我先報告\n\n[14:01] 14:00-A：報告完了", transcript)
+        self.assertNotIn("14:00-B", transcript)
+        with self.inbox.connect() as db:
+            db.execute("INSERT INTO speakers (day,label,meeting,centroid,name) VALUES (?,?,?,?,?)",
+                       ("2026-09-10", "14:00-A", "2026-09-10 14:00", b"", "Bob"))
+        # The summarizer's guess shows with a question mark until the reader settles it.
+        self.assertIn("[14:01] Bob (?)：報告完了", self.get("/v1/days/2026-09-10")[1]["transcript"])
+        self.assertEqual(self.correct("2026-09-10", {"heard": "Bob", "correct": "Xavier"}), (200, {
+            "date": "2026-09-10", "corrected": 1}))
+        transcript = self.get("/v1/days/2026-09-10")[1]["transcript"]
+        self.assertIn("[14:00] Xavier：我先報告\n\n[14:01] Xavier：報告完了", transcript)
+        self.assertIn("[14:00] 我：好 開始吧", transcript)
+
     def test_correction_needs_the_token_a_summary_and_one_short_name(self):
         summary = self.inbox.summaries / "2026-09-10.md"
         summary.write_text("陳偉\n", encoding="utf-8")
@@ -336,6 +356,15 @@ class TranscriptionTests(unittest.TestCase):
         self.assertEqual(whisper[whisper.index("-vm") + 1], "vad.bin")
         self.assertIn("--vad", whisper)
         self.assertEqual(whisper[whisper.index("--prompt") + 1], "PR, deploy")
+
+    def test_match_speaker_keeps_a_voice_and_tells_a_new_one(self):
+        import numpy as np
+        unit = lambda *v: np.array(v, np.float32) / np.linalg.norm(v)
+        bob, carol = unit(1, 0, 0), unit(0, 1, 0)
+        self.assertIsNone(receiver.match_speaker(bob, []))
+        self.assertEqual(receiver.match_speaker(unit(0.9, 0.3, 0.1), [carol, bob]), 1)  # cos 0.94
+        self.assertEqual(receiver.match_speaker(unit(0.6, 0.1, 0.4), [carol, bob]), 1)  # cos 0.82: same person, worse mic
+        self.assertIsNone(receiver.match_speaker(unit(0.2, 0.3, 0.9), [carol, bob]))   # cos ≤ 0.31: someone else
 
     def test_whisper_falls_back_to_cpu_when_the_gpu_run_fails(self):
         commands = []

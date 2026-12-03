@@ -539,6 +539,8 @@ struct NameFixView: View {
     private var tables: [Glossary.Section] { store.glossary.sections.filter(\.hasTable) }
     private var existing: Glossary.Entry? { store.glossary.entry(named: trimmedName) }
     private var confirming: Bool { trimmedHeard.caseInsensitiveCompare(trimmedName) == .orderedSame }
+    /// A meeting voice's label, such as 14:00-B: naming it names a person, not a misheard word.
+    private var isVoice: Bool { trimmedHeard.range(of: #"^\d{2}:\d{2}-[A-Z]$"#, options: .regularExpression) != nil }
 
     /// Places in the summary this would change: every mention, or only the "(?)" when the name was right.
     private var places: Int {
@@ -551,6 +553,7 @@ struct NameFixView: View {
 
     private var outcome: String {
         guard !trimmedName.isEmpty else { return "How summaries should spell it from now on." }
+        if isVoice { return "Names this voice throughout its meeting." }
         if store.glossary.knows(heard: trimmedHeard, means: trimmedName) {
             return confirming || trimmedHeard.isEmpty ? "Already in Names and terms."
                 : "Names and terms already turns “\(trimmedHeard)” into \(trimmedName)."
@@ -579,7 +582,7 @@ struct NameFixView: View {
                 } footer: {
                     Text(outcome)
                 }
-                if existing == nil && !trimmedName.isEmpty && !tables.isEmpty {
+                if !isVoice && existing == nil && !trimmedName.isEmpty && !tables.isEmpty {
                     Section("New entry") {
                         Picker("List under", selection: $sectionTitle) {
                             ForEach(tables) { Text($0.title).tag($0.title) }
@@ -640,7 +643,7 @@ struct NameFixView: View {
         defer { saving = false }
         let heard = trimmedHeard, name = trimmedName
         // A failed earlier attempt left the edit here unsent, so send it even when nothing new was learnt.
-        if store.glossary.learn(heard: heard, means: name, note: note, in: sectionTitle) || store.failed {
+        if !isVoice, store.glossary.learn(heard: heard, means: name, note: note, in: sectionTitle) || store.failed {
             await store.save()
             if store.conflict != nil {
                 // The desktop changed the file since it was read; add this one entry to its copy.
@@ -653,7 +656,7 @@ struct NameFixView: View {
                 return
             }
         }
-        if fixSummary && places > 0 {
+        if isVoice || fixSummary && places > 0 {
             do {
                 _ = try await SummaryStore.shared.correct(date: date, heard: heard, name: name)
                 await onCorrected()

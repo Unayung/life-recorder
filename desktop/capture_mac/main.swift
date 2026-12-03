@@ -87,7 +87,7 @@ func meetingApp(_ apps: [String]) -> String? {
 
 // MARK: Recording
 
-/// Writes mono 16 kHz AAC in 60-second files named by their UTC start time. A file is moved into the spool
+/// Writes stereo 16 kHz AAC (microphone left, the call right) in 60-second files named by their UTC start time. A file is moved into the spool
 /// only once it is closed, so the uploader never sees one that is still being written.
 final class SegmentWriter {
     private let spool: URL, partial: URL
@@ -99,21 +99,24 @@ final class SegmentWriter {
         partial = spool.appendingPathComponent("recording")
         try FileManager.default.createDirectory(at: partial, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
-        input = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: inputRate, channels: 1, interleaved: false)!
-        output = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: outputRate, channels: 1, interleaved: false)!
+        input = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: inputRate, channels: 2, interleaved: false)!
+        output = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: outputRate, channels: 2, interleaved: false)!
         guard let converter = AVAudioConverter(from: input, to: output) else {
             throw CoreAudioError(what: "Sample rate converter", status: -1)
         }
         self.converter = converter
     }
 
-    func append(_ samples: [Float]) {
-        guard !samples.isEmpty,
+    /// One array per channel, the same length.
+    func append(_ channels: [[Float]]) {
+        guard let samples = channels.first, !samples.isEmpty,
               let buffer = AVAudioPCMBuffer(pcmFormat: input, frameCapacity: AVAudioFrameCount(samples.count)),
               let converted = AVAudioPCMBuffer(pcmFormat: output, frameCapacity:
                 AVAudioFrameCount(Double(samples.count) * outputRate / input.sampleRate) + 64) else { return }
         buffer.frameLength = AVAudioFrameCount(samples.count)
-        samples.withUnsafeBufferPointer { buffer.floatChannelData![0].update(from: $0.baseAddress!, count: $0.count) }
+        for (index, channel) in channels.enumerated() {
+            channel.withUnsafeBufferPointer { buffer.floatChannelData![index].update(from: $0.baseAddress!, count: $0.count) }
+        }
         var fed = false, error: NSError?
         converter.convert(to: converted, error: &error) { _, status in
             if fed { status.pointee = .noDataNow; return nil }
@@ -140,8 +143,8 @@ final class SegmentWriter {
         name = segmentName(Date())
         frames = 0
         file = try AVAudioFile(forWriting: partial.appendingPathComponent(name), settings: [
-            AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: outputRate, AVNumberOfChannelsKey: 1,
-            AVEncoderBitRateKey: 32_000,  // Plenty for speech; 64k is above what AAC allows at 16 kHz mono.
+            AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: outputRate, AVNumberOfChannelsKey: 2,
+            AVEncoderBitRateKey: 48_000,  // Plenty for two channels of speech; AAC caps the rate at 16 kHz.
         ], commonFormat: .pcmFormatFloat32, interleaved: false)
     }
 
@@ -165,7 +168,7 @@ let nameFormat: DateFormatter = {
 func segmentName(_ date: Date) -> String { nameFormat.string(from: date) + ".m4a" }
 
 /// A private aggregate device of the current microphone plus a tap on every other process's output,
-/// mixed down to one channel.
+/// kept apart so the receiver can tell "me" from the call.
 final class MeetingCapture {
     let mic: AudioObjectID
     private var tap = AudioObjectID(kAudioObjectUnknown), aggregate = AudioObjectID(kAudioObjectUnknown)
@@ -212,7 +215,7 @@ final class MeetingCapture {
             let writer = try SegmentWriter(spool: spool, inputRate: rate)
             self.writer = writer
             try check(AudioDeviceCreateIOProcIDWithBlock(&proc, aggregate, queue) { _, input, _, _, _ in
-                writer.append(MeetingCapture.mix(input, layout: layout))
+                writer.append(MeetingCapture.split(input, layout: layout))
             }, "Creating the capture callback")
             try check(AudioDeviceStart(aggregate, proc), "Starting capture")
         } catch {
@@ -221,15 +224,16 @@ final class MeetingCapture {
         }
     }
 
-    /// Averages each stream's channels, then sums the streams: the microphone plus the system audio.
-    static func mix(_ list: UnsafePointer<AudioBufferList>, layout: [Int]) -> [Float] {
+    /// The microphone (the aggregate's main sub-device, its first stream) and the system audio (every
+    /// stream after it, the tap's), each averaged down to one channel.
+    static func split(_ list: UnsafePointer<AudioBufferList>, layout: [Int]) -> [[Float]] {
         let buffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: list))
-        guard let first = buffers.first, first.mNumberChannels > 0 else { return [] }
+        guard let first = buffers.first, first.mNumberChannels > 0 else { return [[], []] }
         let frames = Int(first.mDataByteSize) / (4 * Int(first.mNumberChannels))
         let groups = layout.reduce(0, +) == buffers.count ? layout : Array(repeating: 1, count: buffers.count)
-        var mixed = [Float](repeating: 0, count: frames), index = 0
-        for count in groups {
-            let group = buffers[index..<index + count]
+        var split = [[Float]](repeating: [Float](repeating: 0, count: frames), count: 2), index = 0
+        for (number, count) in groups.enumerated() {
+            let group = buffers[index..<index + count], side = number == 0 ? 0 : 1
             index += count
             let channels = group.reduce(0) { $0 + Int($1.mNumberChannels) }
             guard channels > 0 else { continue }
@@ -238,12 +242,11 @@ final class MeetingCapture {
                 guard let data = buffer.mData?.assumingMemoryBound(to: Float.self) else { continue }
                 let width = Int(buffer.mNumberChannels)
                 for frame in 0..<min(frames, Int(buffer.mDataByteSize) / (4 * width)) {
-                    for channel in 0..<width { mixed[frame] += data[frame * width + channel] * scale }
+                    for channel in 0..<width { split[side][frame] += data[frame * width + channel] * scale }
                 }
             }
         }
-        for i in mixed.indices { mixed[i] = max(-1, min(1, mixed[i])) }
-        return mixed
+        return split.map { $0.map { max(-1, min(1, $0)) } }
     }
 
     func stop() {

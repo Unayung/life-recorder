@@ -188,6 +188,23 @@ desktop/capture_mac/install.sh --receiver https://127.0.0.1:8765
 
 macOS asks once for microphone and system audio access. Its device ID is written to `desktop-device-id` in the data directory; put it in your summary conventions so Claude knows those clips hold both sides of a call.
 
+#### Telling the speakers in a call apart
+
+Desktop captures (Mac and Linux) record the microphone on the left channel and the call on the right. With two small models the receiver writes the transcript one turn per line: `我` for the microphone, and a label such as `14:00-B` for each other voice, kept the same across every clip of the meeting that started at 14:00. The summarizer guesses names from the conversation and the calendar and shows them with `(?)`. Fixing a label or a guessed name with "Fix a name", on the phone or the Mac, renames that voice throughout its meeting.
+
+This needs numpy and sherpa-onnx, so the receiver runs from a virtual environment:
+
+```sh
+python3 -m venv .venv && .venv/bin/pip install numpy sherpa-onnx
+curl -L -o models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx \
+  https://huggingface.co/csukuangfj/speaker-embedding-models/resolve/main/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx
+curl -L -o models/pyannote-segmentation-3-0.onnx \
+  https://huggingface.co/csukuangfj/sherpa-onnx-pyannote-segmentation-3-0/resolve/main/model.onnx
+```
+
+Then run step 4's `receiver/setup.py` again with `.venv/bin/python` in place of `python3`, adding
+`--speaker-model "$PWD/models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx" --segmentation-model "$PWD/models/pyannote-segmentation-3-0.onnx"`.
+
 ## Running the receiver on Linux
 
 The reference deployment runs the receiver, the Linux meeting capture and the summarizer as systemd user services; see [`deploy/omarchy/README.md`](deploy/omarchy/README.md). The differences from the Mac:
