@@ -205,6 +205,14 @@ curl -L -o models/pyannote-segmentation-3-0.onnx \
 Then run step 4's `receiver/setup.py` again with `.venv/bin/python` in place of `python3`, adding
 `--speaker-model "$PWD/models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx" --segmentation-model "$PWD/models/pyannote-segmentation-3-0.onnx"`.
 
+Google Meet knows who held the floor, so when a call had transcription or Gemini notes turned on, the summarizer first guesses each voice from Meet's own transcript: a label becomes whoever's transcript entries overlap its speech the longest. It needs [gog](https://github.com/steipete/gogcli) signed in with the `meet` service, the Meet REST API enabled in gog's Cloud project, and the account's address in the data directory:
+
+```sh
+echo you@example.com > ~/.local/share/life-recorder/meet-account
+```
+
+Meet's entries are up to 30 seconds long and overlap one another, so the result is still a guess with `(?)`.
+
 ## Running the receiver on Linux
 
 The reference deployment runs the receiver, the Linux meeting capture and the summarizer as systemd user services; see [`deploy/omarchy/README.md`](deploy/omarchy/README.md). The differences from the Mac:

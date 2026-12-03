@@ -244,6 +244,9 @@ class ReceiverTests(unittest.TestCase):
             self.assertEqual(speakers.transcribe(row, wav, []), "14:00-A：大家好")
         with self.inbox.connect() as db:
             self.assertEqual([r["label"] for r in db.execute("SELECT label FROM speakers")], ["14:00-A"])
+            # Only the voice that spoke leaves its speaking time, in unix seconds, for a meeting transcript to name.
+            self.assertEqual([tuple(r) for r in db.execute("SELECT label,start,end FROM turns")],
+                             [("14:00-A", 1789048800.0, 1789048801.0)])
 
     def test_too_short_a_voice_joins_the_closest_one_instead_of_starting_a_new_one(self):
         import numpy as np

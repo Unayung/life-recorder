@@ -99,6 +99,9 @@ class Inbox:
             db.execute("""CREATE TABLE IF NOT EXISTS speakers (
                 day TEXT NOT NULL, label TEXT NOT NULL, meeting TEXT NOT NULL, centroid BLOB NOT NULL,
                 name TEXT, guessed INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (day, label))""")
+            # When each labelled voice spoke (unix seconds), so a meeting app's own transcript can name it.
+            db.execute("CREATE TABLE IF NOT EXISTS turns (meeting TEXT NOT NULL, label TEXT NOT NULL,"
+                       " start REAL NOT NULL, end REAL NOT NULL)")
         # Recover a crash after a transcript transaction but before Markdown refresh.
         self.export()
         self.cleanup_completed()
@@ -584,6 +587,11 @@ class Speakers:
             if text and who != "我":
                 heard.setdefault(who, []).append(others[a:b])
         labels = {who: self.label(meeting, np.concatenate(parts)) for who, parts in heard.items()}
+        start = datetime.fromisoformat(row["started"].replace("Z", "+00:00")).timestamp()
+        with self.inbox.connect() as db:  # ponytail: a retried clip adds its turns twice; votes only scale.
+            db.executemany("INSERT INTO turns (meeting,label,start,end) VALUES (?,?,?,?)",
+                           [(meeting, labels[who], start + a / 16000, start + b / 16000)
+                            for (a, b, who, _), text in zip(turns, texts) if text and who in labels])
         lines = []
         for (_, _, who, _), text in zip(turns, texts):
             who = labels.get(who, who)
