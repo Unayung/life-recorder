@@ -222,6 +222,43 @@ class ReceiverTests(unittest.TestCase):
         self.assertIn("[14:00] Xavier：我先報告\n\n[14:01] Xavier：報告完了", transcript)
         self.assertIn("[14:00] 我：好 開始吧", transcript)
 
+    def test_a_meeting_voice_that_said_nothing_gets_no_label(self):
+        import numpy as np
+        import wave
+        _, _, chunk = self.upload(started="2026-09-10T14:00:00.000Z")
+        with self.inbox.connect() as db:
+            row = db.execute("SELECT * FROM chunks WHERE id=?", (chunk,)).fetchone()
+        span = lambda start, end, speaker: mock.Mock(start=start, end=end, speaker=speaker)
+        # Nothing on the microphone; on the call, voice 0 talks and voice 1 only coughs.
+        results = iter([[], [span(0.0, 1.0, 0), span(1.0, 1.5, 1)]])
+        speakers = object.__new__(receiver.Speakers)
+        speakers.np, speakers.inbox = np, self.inbox
+        speakers.diarizer = mock.Mock(process=lambda audio: mock.Mock(sort_by_start_time=lambda: next(results)))
+        voices = iter([[1.0, 0.0], [0.0, 1.0]])  # Every embedding is a different person.
+        speakers.extractor = mock.Mock(compute=lambda stream: next(voices))
+        wav = Path(self.temp.name) / "clip.wav"
+        with wave.open(str(wav), "wb") as out:
+            out.setnchannels(2), out.setsampwidth(2), out.setframerate(16000)
+            out.writeframes(b"\0" * 2 * 2 * 32000)
+        with mock.patch.object(receiver, "run_whisper", return_value=["大家好", ""]):
+            self.assertEqual(speakers.transcribe(row, wav, []), "14:00-A：大家好")
+        with self.inbox.connect() as db:
+            self.assertEqual([r["label"] for r in db.execute("SELECT label FROM speakers")], ["14:00-A"])
+
+    def test_too_short_a_voice_joins_the_closest_one_instead_of_starting_a_new_one(self):
+        import numpy as np
+        speakers = object.__new__(receiver.Speakers)
+        speakers.np, speakers.inbox = np, self.inbox
+        voices = iter([[1.0, 0.0], [0.0, 1.0], [0.0, 1.0]])  # Bob, then twice someone unlike him.
+        speakers.extractor = mock.Mock(compute=lambda stream: next(voices))
+        second = lambda seconds: np.zeros(int(seconds * 16000), np.float32)
+        self.assertEqual(speakers.label("2026-09-10 14:00", second(1)), "14:00-A")  # The first voice always counts.
+        self.assertEqual(speakers.label("2026-09-10 14:00", second(1)), "14:00-A")  # A lone "好" is no new person.
+        self.assertEqual(speakers.label("2026-09-10 14:00", second(2)), "14:00-B")
+        with self.inbox.connect() as db:
+            bob = db.execute("SELECT centroid FROM speakers WHERE label='14:00-A'").fetchone()["centroid"]
+        self.assertEqual(np.frombuffer(bob, np.float32).tolist(), [1.0, 0.0])  # The short one left Bob's print alone.
+
     def test_correction_needs_the_token_a_summary_and_one_short_name(self):
         summary = self.inbox.summaries / "2026-09-10.md"
         summary.write_text("陳偉\n", encoding="utf-8")

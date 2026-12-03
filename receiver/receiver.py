@@ -36,6 +36,8 @@ UNSURE_MARK = r"(?:[ \t]?[(（][?？][)）])?"
 # the second other voice in the meeting that started at 14:00. Labels are unique within a day.
 SPEAKER = re.compile(r"(我|\d{2}:\d{2}-[A-Z])：")
 MEETING_GAP = 120  # Seconds between a desktop recording's segments that still count as one meeting.
+# Less speech than this is too little for a trustworthy voice print, so it never starts a new voice.
+NEW_VOICE_SECONDS = 1.5
 
 
 def atomic_write(path: Path, data: bytes):
@@ -561,11 +563,8 @@ class Speakers:
         voices = {}
         for span in self.diarizer.process(others).sort_by_start_time():
             voices.setdefault(span.speaker, []).append((int(span.start * 16000), int(span.end * 16000)))
-        if voices:
-            meeting = self.meeting(row)
-            for spans in voices.values():
-                label = self.label(meeting, np.concatenate([others[a:b] for a, b in spans]))
-                turns += [(a, b, label, others) for a, b in spans]
+        meeting = self.meeting(row) if voices else None
+        turns += [(a, b, speaker, others) for speaker, spans in voices.items() for a, b in spans]
         turns.sort(key=lambda turn: turn[0])
         paths = []
         for i, (a, b, _, source) in enumerate(turns):
@@ -578,9 +577,16 @@ class Speakers:
         finally:
             for path in paths:
                 path.unlink(missing_ok=True)
+        texts = [clean_transcript(text) for text in texts]
+        # A voice gets a meeting label only once it said something, so noise and coughs mint no labels.
+        heard = {}
+        for (a, b, who, _), text in zip(turns, texts):
+            if text and who != "我":
+                heard.setdefault(who, []).append(others[a:b])
+        labels = {who: self.label(meeting, np.concatenate(parts)) for who, parts in heard.items()}
         lines = []
         for (_, _, who, _), text in zip(turns, texts):
-            text = clean_transcript(text)
+            who = labels.get(who, who)
             if text and lines and lines[-1][0] == who:
                 lines[-1][1] += " " + text
             elif text:
@@ -613,13 +619,16 @@ class Speakers:
             rows = db.execute("SELECT label,centroid FROM speakers WHERE meeting=? ORDER BY label", (meeting,)).fetchall()
             known = [np.frombuffer(r["centroid"], np.float32) for r in rows]
             index = match_speaker(voice, known)
-            if index is None and len(rows) < len(ascii_uppercase):
+            short = len(audio) < NEW_VOICE_SECONDS * 16000
+            if index is None and len(rows) < len(ascii_uppercase) and not (short and rows):
                 label = f"{meeting[-5:]}-{ascii_uppercase[len(rows)]}"
                 db.execute("INSERT INTO speakers (day,label,meeting,centroid) VALUES (?,?,?,?)",
                            (meeting[:10], label, meeting, voice.tobytes()))
                 return label
-            if index is None:  # ponytail: a 27th voice joins whoever it is closest to.
+            if index is None:  # A short "好" or a 27th voice joins whoever it sounds closest to.
                 index = int(np.argmax([voice @ v for v in known]))
+            if short:  # Too little audio to move anyone's voice print.
+                return rows[index]["label"]
             # The voice drifts toward everything heard from this speaker so far.
             centroid = known[index] + voice
             centroid /= np.linalg.norm(centroid) or 1
